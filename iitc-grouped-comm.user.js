@@ -31,6 +31,14 @@ function wrapper(plugin_info) {
     // The entry point for this plugin.
     function setup() {
 
+        // Messages of one player that are at most this far apart form one group.
+        const TIME_WINDOW_MS = 2000;
+        // Messages of one player about a portal already in the group join it up to this far apart.
+        const PORTAL_WINDOW_MS = 5 * 60 * 1000;
+
+        // Groups the user expanded, keyed by the GUID of the group's first message.
+        const expandedGroups = new Set();
+
         function getMarkupOrder(data) {
             for (const ent of data.markup) {
                 switch (ent[1].plain) {
@@ -55,57 +63,154 @@ function wrapper(plugin_info) {
             return 8;
         }
 
-        const parseMsgDataOriginal = IITC.comm.parseMsgData;
-        IITC.comm.parseMsgData = function (data) {
-            const result = parseMsgDataOriginal(data);
-            result.groupKey = `${result.time}-${result.player.name}`;
-            result.groupOrder = getMarkupOrder(result);
-            return result;
-        };
-
-        const renderDataOriginal = IITC.comm.renderData;
-        IITC.comm.renderData = function (data, element, likelyWereOldMsgs, sortedGuids) {
-            if (!sortedGuids) {
-                return renderDataOriginal(data, element, likelyWereOldMsgs, sortedGuids);
+        // Computed on demand, so messages parsed before this plugin started work as well.
+        function getOrder(parsed) {
+            if (parsed.groupOrder === undefined) {
+                parsed.groupOrder = getMarkupOrder(parsed);
             }
+            return parsed.groupOrder;
+        }
 
-            // Messages of one group share the same timestamp, so ordering inside equal
-            // timestamps is enough. toSorted() is stable, so everything else keeps the
-            // order IITC gave us.
-            const guids = sortedGuids
-                .filter((guid) => !IITC.comm.declarativeMessageFilter.filterMessage(data[guid][4]))
-                .toSorted((a, b) => {
-                    const pa = data[a][4];
-                    const pb = data[b][4];
-                    return pa.time - pb.time
-                        || pa.groupKey.localeCompare(pb.groupKey)
-                        || pa.groupOrder - pb.groupOrder;
-                });
+        function getPortalKey(parsed) {
+            const ent = parsed.markup.find((e) => e[0] === 'PORTAL');
+            return ent ? `${ent[1].latE6},${ent[1].lngE6}` : null;
+        }
 
-            // Hand IITC a view of the data in which follow-up rows of a group carry an
-            // extra class. The stored row HTML stays untouched, since a row's position
-            // in its group can change when new messages arrive.
-            const view = {};
-            let prevGroupKey = null;
+        function belongsToGroup(group, parsed) {
+            const last = group.last;
+            if (!parsed.player.name || parsed.player.name !== last.player.name) {
+                return false;
+            }
+            const gap = parsed.time - last.time;
+            if (gap <= TIME_WINDOW_MS) {
+                return true;
+            }
+            const portal = getPortalKey(parsed);
+            return gap <= PORTAL_WINDOW_MS && portal !== null && group.portals.has(portal);
+        }
+
+        function buildGroups(data, guids) {
+            const groups = [];
+            let group = null;
             for (const guid of guids) {
-                const msg = data[guid];
-                const groupKey = msg[4].groupKey;
-                view[guid] = groupKey === prevGroupKey
-                    ? [msg[0], msg[1], msg[2].replace('class="', 'class="comm-extra-row '), msg[3], msg[4]]
-                    : msg;
-                prevGroupKey = groupKey;
+                const parsed = data[guid][4];
+                if (group && belongsToGroup(group, parsed)) {
+                    group.guids.push(guid);
+                } else {
+                    group = { guids: [guid], portals: new Set() };
+                    groups.push(group);
+                }
+                group.last = parsed;
+                const portal = getPortalKey(parsed);
+                if (portal !== null) {
+                    group.portals.add(portal);
+                }
             }
+            return groups;
+        }
 
-            return renderDataOriginal(view, element, likelyWereOldMsgs, guids);
-        };
+        function toggleLabel(count, expanded) {
+            return expanded ? '−' : `+${count}`;
+        }
+
+        function withRow(msg, html) {
+            return [msg[0], msg[1], html, msg[3], msg[4]];
+        }
+
+        function markRow(html, groupId, classNames) {
+            return html
+                .replace('<tr ', `<tr data-comm-group="${groupId}" `)
+                .replace('class="', `class="${classNames} `);
+        }
+
+        IITC.comm.renderData = (function (renderDataOriginal) {
+            return function (data, element, likelyWereOldMsgs, sortedGuids) {
+                if (!sortedGuids) {
+                    return renderDataOriginal(data, element, likelyWereOldMsgs, sortedGuids);
+                }
+
+                // toSorted() is stable: only messages with the same timestamp change places.
+                const guids = sortedGuids
+                    .filter((guid) => !IITC.comm.declarativeMessageFilter.filterMessage(data[guid][4]))
+                    .toSorted((a, b) => {
+                        const pa = data[a][4];
+                        const pb = data[b][4];
+                        return pa.time - pb.time
+                            || pa.player.name.localeCompare(pb.player.name)
+                            || getOrder(pa) - getOrder(pb);
+                    });
+
+                // Hand IITC a view of the data with the grouping classes added. The stored
+                // row HTML stays untouched, since groups change when new messages arrive.
+                const view = {};
+                for (const group of buildGroups(data, guids)) {
+                    const [head, ...rest] = group.guids;
+                    if (rest.length === 0) {
+                        view[head] = data[head];
+                        continue;
+                    }
+
+                    const expanded = expandedGroups.has(head);
+                    const toggle = `<span class="comm-group-toggle" data-count="${rest.length}">${toggleLabel(rest.length, expanded)}</span>`;
+                    view[head] = withRow(data[head], markRow(data[head][2], head, 'comm-group-head')
+                        .replace(/<\/td><\/tr>$/, `${toggle}</td></tr>`));
+
+                    let prevTime = window.unixTimeToHHmm(data[head][0]);
+                    for (const guid of rest) {
+                        const time = window.unixTimeToHHmm(data[guid][0]);
+                        let classNames = 'comm-extra-row';
+                        if (time === prevTime) classNames += ' comm-same-time';
+                        if (!expanded) classNames += ' comm-collapsed';
+                        view[guid] = withRow(data[guid], markRow(data[guid][2], head, classNames));
+                        prevTime = time;
+                    }
+                }
+
+                return renderDataOriginal(view, element, likelyWereOldMsgs, guids);
+            };
+        })(IITC.comm.renderData);
+
+        $(document).on('click', '#chat .comm-group-toggle', function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+            const row = this.closest('tr');
+            const groupId = row.dataset.commGroup;
+            const expand = !expandedGroups.has(groupId);
+            if (expand) {
+                expandedGroups.add(groupId);
+            } else {
+                expandedGroups.delete(groupId);
+            }
+            for (const extra of row.parentNode.querySelectorAll('tr.comm-extra-row')) {
+                if (extra.dataset.commGroup === groupId) {
+                    extra.classList.toggle('comm-collapsed', !expand);
+                }
+            }
+            this.textContent = toggleLabel(this.dataset.count, expand);
+        });
 
         $('<style>').prop('type', 'text/css').text(`
-#chat tr.comm-extra-row > td:nth-child(1), #chat tr.comm-extra-row > td:nth-child(2) {
+#chat tr.comm-extra-row.comm-collapsed {
+    display: none;
+}
+
+#chat tr.comm-extra-row > td:nth-child(2),
+#chat tr.comm-extra-row.comm-same-time > td:nth-child(1) {
     visibility: hidden;
 }
 
-#chat tr:has(+ tr.comm-extra-row) > td {
+#chat tr:has(+ tr.comm-extra-row:not(.comm-collapsed)) > td {
     padding-bottom: 0;
+}
+
+#chat .comm-group-toggle {
+    margin-left: 0.5em;
+    padding: 0 0.4em;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.15);
+    cursor: pointer;
+    white-space: nowrap;
+    font-size: smaller;
 }
 `).appendTo('head');
 
