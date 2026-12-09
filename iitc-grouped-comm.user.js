@@ -31,8 +31,6 @@ function wrapper(plugin_info) {
     // The entry point for this plugin.
     function setup() {
 
-        const parseMsgDataOriginal = IITC.comm.parseMsgData;
-
         function getMarkupOrder(data) {
             for (const ent of data.markup) {
                 switch (ent[1].plain) {
@@ -57,63 +55,49 @@ function wrapper(plugin_info) {
             return 8;
         }
 
-        IITC.comm.parseMsgData = function(data) {
+        const parseMsgDataOriginal = IITC.comm.parseMsgData;
+        IITC.comm.parseMsgData = function (data) {
             const result = parseMsgDataOriginal(data);
             result.groupKey = `${result.time}-${result.player.name}`;
-            result.orderKey = `${result.groupKey}-${getMarkupOrder(result)}`;
+            result.groupOrder = getMarkupOrder(result);
             return result;
-        }
+        };
 
+        const renderDataOriginal = IITC.comm.renderData;
         IITC.comm.renderData = function (data, element, likelyWereOldMsgs, sortedGuids) {
-            const elm = document.getElementById(element);
-            if (!IITC.utils._isVisible(elm)) {
-                return;
+            if (!sortedGuids) {
+                return renderDataOriginal(data, element, likelyWereOldMsgs, sortedGuids);
             }
 
-            const vals = sortedGuids.toSorted((a, b) => {
-                const orderKeyA = data[a][4].orderKey;
-                const orderKeyB = data[b][4].orderKey;
-                return orderKeyA < orderKeyB ? -1 : orderKeyA > orderKeyB ? 1 : 0;
-            });
+            // Messages of one group share the same timestamp, so ordering inside equal
+            // timestamps is enough. toSorted() is stable, so everything else keeps the
+            // order IITC gave us.
+            const guids = sortedGuids
+                .filter((guid) => !IITC.comm.declarativeMessageFilter.filterMessage(data[guid][4]))
+                .toSorted((a, b) => {
+                    const pa = data[a][4];
+                    const pb = data[b][4];
+                    return pa.time - pb.time
+                        || pa.groupKey.localeCompare(pb.groupKey)
+                        || pa.groupOrder - pb.groupOrder;
+                });
 
-            // render to string with date separators inserted
-            let msgs = '';
-            let prevTime = null;
+            // Hand IITC a view of the data in which follow-up rows of a group carry an
+            // extra class. The stored row HTML stays untouched, since a row's position
+            // in its group can change when new messages arrive.
+            const view = {};
             let prevGroupKey = null;
-            vals.forEach((guid) => {
+            for (const guid of guids) {
                 const msg = data[guid];
-                if (IITC.comm.declarativeMessageFilter.filterMessage(msg[4])) return;
-                const nextTime = new Date(msg[0]).toLocaleDateString();
-                const nextGroupKey = msg[4].groupKey;
-                if (prevTime && prevTime !== nextTime) {
-                    msgs += IITC.comm.renderDivider(nextTime);
-                }
-                if (prevGroupKey === nextGroupKey) {
-                    msgs += msg[2].replace('class="', 'class="comm-extra-row ');
-                } else {
-                    msgs += msg[2];
-                }
-                prevTime = nextTime;
-                prevGroupKey = nextGroupKey;
-            });
-
-            const firstRender = !elm.hasChildNodes();
-            const scrollBefore = window.scrollBottom(elm);
-            elm.innerHTML = `<table>${msgs}</table>`;
-
-            const state = IITC.chat.channelState(elm);
-            if (firstRender) {
-                state.needsScrollTop = 99999999;
-            } else {
-                IITC.chat.keepScrollPosition(elm, scrollBefore, likelyWereOldMsgs);
+                const groupKey = msg[4].groupKey;
+                view[guid] = groupKey === prevGroupKey
+                    ? [msg[0], msg[1], msg[2].replace('class="', 'class="comm-extra-row '), msg[3], msg[4]]
+                    : msg;
+                prevGroupKey = groupKey;
             }
 
-            if (state.needsScrollTop) {
-                state.ignoreNextScroll = true;
-                elm.scrollTop = state.needsScrollTop;
-                state.needsScrollTop = null;
-            }
-        }
+            return renderDataOriginal(view, element, likelyWereOldMsgs, guids);
+        };
 
         $('<style>').prop('type', 'text/css').text(`
 #chat tr.comm-extra-row > td:nth-child(1), #chat tr.comm-extra-row > td:nth-child(2) {
