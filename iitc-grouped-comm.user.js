@@ -129,6 +129,13 @@ function wrapper(plugin_info) {
                     return renderDataOriginal(data, element, likelyWereOldMsgs, sortedGuids);
                 }
 
+                // IITC draws nothing into a hidden channel, so skip the sorting and grouping too.
+                // checkVisibility() is the standard counterpart of IITC's private _isVisible().
+                const elm = document.getElementById(element);
+                if (!elm || (elm.checkVisibility && !elm.checkVisibility())) {
+                    return;
+                }
+
                 // toSorted() is stable: only messages with the same timestamp change places.
                 const guids = sortedGuids
                     .filter((guid) => !IITC.comm.declarativeMessageFilter.filterMessage(data[guid][4]))
